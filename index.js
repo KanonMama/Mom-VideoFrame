@@ -1,8 +1,8 @@
 /**
  * Mom Video Frame — a purely local floating screen for SillyTavern.
- * No SillyTavern API access, no key access. External requests only when the user starts an embedded player (YouTube, Vimeo or direct file).
+ * No SillyTavern API access, no key access. External requests only when the user starts an embedded player (YouTube, VK, Vimeo, a Telegram post or a direct file).
  */
-const MVF_VERSION = '1.3.1';
+const MVF_VERSION = '2.0.0';
 const MVF_STORAGE_KEY = 'mom-video-frame:v1';
 const MVF_MIN_W = 270;
 const MVF_MIN_H = 190;
@@ -11,7 +11,7 @@ const MVF_THEMES = ['dispatch', 'crt', 'vhs', 'metro', 'noir', 'tavern'];
 
 const MVF_DEFAULTS = {
     x: null, y: 98, w: 364, h: 252,
-    theme: 'dispatch', mode: 'frame',
+    theme: 'dispatch', mode: 'embed',
     title: 'ЭФИР 01',
     labelVisible: true,
     frameWidth: 10,
@@ -31,7 +31,7 @@ function mvfLoadSettings() {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...MVF_DEFAULTS };
         const data = { ...MVF_DEFAULTS, ...raw };
         data.theme = MVF_THEMES.includes(data.theme) ? data.theme : 'dispatch';
-        data.mode = data.mode === 'embed' ? 'embed' : 'frame';
+        data.mode = data.mode === 'frame' ? 'frame' : 'embed';
         data.title = typeof data.title === 'string' ? data.title.slice(0, 30) : MVF_DEFAULTS.title;
         data.savedUrl = typeof data.savedUrl === 'string' ? data.savedUrl.slice(0, 2048) : '';
         data.labelVisible = data.labelVisible !== false;
@@ -82,14 +82,23 @@ function mvfGetVideoSource(rawUrl) {
         const t = mvfParseStart(url.searchParams.get('t') || url.searchParams.get('start'));
         const params = new URLSearchParams({ rel: '0', playsinline: '1' });
         if (t) params.set('start', String(t));
-        return { type: 'iframe', provider: 'youtube', youtubeId, startSeconds: t, src: `https://www.youtube-nocookie.com/embed/${youtubeId}?${params.toString()}`, name: 'YouTube' };
+        return { type: 'iframe', provider: 'youtube', volume: true, youtubeId, startSeconds: t, src: `https://www.youtube-nocookie.com/embed/${youtubeId}?${params.toString()}`, name: 'YouTube' };
     }
     if (host === 'vimeo.com' || host === 'player.vimeo.com') {
         const match = url.pathname.match(/(?:^|\/)(?:video\/)?(\d+)(?:\/|$)/);
         if (match) return { type: 'iframe', provider: 'vimeo', src: `https://player.vimeo.com/video/${match[1]}`, name: 'Vimeo' };
     }
+    // VK: vk.com/video-123_456, vkvideo.ru/clip-123_456, /video?z=video-123_456. The embed needs no key;
+    // VK itself refuses some videos ("only on partner sites") — the player API reports that as an error.
+    const vk = ['vk.com', 'm.vk.com', 'vkvideo.ru'].includes(host)
+        ? /(?:^|[=/])(?:video|clip)(-?\d+)_(\d+)(?:[/?&]|$)/.exec(`${url.pathname}&z=${url.searchParams.get('z')}`) : null;
+    if (vk) return { type: 'iframe', provider: 'vk', volume: true, src: `https://vkvideo.ru/video_ext.php?oid=${vk[1]}&id=${vk[2]}&js_api=1`, name: 'VK' };
+    // Telegram: one post of a public channel or group, t.me/channel/123, through Telegram's own post widget.
+    // The widget gives no autoplay, no outside volume and no "ended" signal. Private chats (t.me/c/…) are not embeddable.
+    const tg = ['t.me', 'telegram.me'].includes(host) ? /^\/([A-Za-z0-9_]{3,32})\/(\d{1,12})\/?$/.exec(url.pathname) : null;
+    if (tg) return { type: 'iframe', provider: 'telegram', src: `https://t.me/${tg[1]}/${tg[2]}?embed=1`, name: 'Telegram' };
     if (/\.(mp4|webm|ogg)$/i.test(url.pathname)) {
-        return { type: 'video', provider: 'file', src: url.href, name: 'Видео по ссылке' };
+        return { type: 'video', provider: 'file', volume: true, src: url.href, name: 'Видео по ссылке' };
     }
     return null;
 }
@@ -134,6 +143,27 @@ function mvfGetYouTubeAPI() {
     return mvfYoutubeAPI;
 }
 
+let mvfVkApi = null;
+/** VK's official player script (volume, pause, "ended"). It loads on demand and defines globalThis.VK. */
+function mvfGetVKAPI() {
+    if (globalThis.VK?.VideoPlayer) return Promise.resolve(globalThis.VK);
+    if (mvfVkApi) return mvfVkApi;
+    mvfVkApi = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://vk.com/js/api/videoplayer.js';
+        script.async = true;
+        // The script sets window.VK while loading, so by onload it is either ready or was blocked.
+        script.onload = () => globalThis.VK?.VideoPlayer ? resolve(globalThis.VK) : reject(new Error('VK player API unavailable'));
+        script.onerror = () => reject(new Error('VK player API unavailable'));
+        document.head.append(script);
+    }).catch(error => {
+        console.warn('[Mom Video Frame] VK API not ready:', error);
+        mvfVkApi = null;
+        return null;
+    });
+    return mvfVkApi;
+}
+
 function mvfInit() {
     if (document.getElementById('mom-video-frame-root')) return;
     const host = document.createElement('div');
@@ -166,11 +196,11 @@ function mvfInit() {
         </header>
         <div class="mvf-screen mvf-frame-mode" id="mvf-screen">
           <div class="mvf-markings" aria-hidden="true"><span>◤</span><span>◥</span><span>◣</span><span>◢</span></div>
-          <div class="mvf-placeholder" id="mvf-placeholder">
-            <div class="mvf-screen-symbol">▹</div>
-            <div id="mvf-placeholder-primary">ПРИЛОЖИ ОКНО С ВИДЕО</div>
-            <small id="mvf-placeholder-secondary">перетащи видео сюда и подгони размер рамки</small>
-          </div>
+          <button type="button" class="mvf-placeholder" id="mvf-placeholder">
+            <span class="mvf-screen-symbol">▹</span>
+            <span id="mvf-placeholder-primary">НЕТ СИГНАЛА</span>
+            <small id="mvf-placeholder-secondary">нажми и вставь ссылку на видео</small>
+          </button>
           <div class="mvf-player" id="mvf-player" hidden></div>
           <div class="mvf-overlay" aria-hidden="true"></div>
           <div class="mvf-input-shield" id="mvf-input-shield" aria-hidden="true" hidden></div>
@@ -204,7 +234,7 @@ function mvfInit() {
           <div class="mvf-hint" id="mvf-mode-hint"></div>
           <div class="mvf-url-box" id="mvf-url-box" hidden>
             <label for="mvf-url">ССЫЛКА НА ВИДЕО</label>
-            <input id="mvf-url" type="url" spellcheck="false" placeholder="YouTube, Vimeo или .mp4 / .webm" autocomplete="off" maxlength="2048" />
+            <input id="mvf-url" type="url" spellcheck="false" placeholder="YouTube, VK, Telegram, Vimeo или .mp4 / .webm" autocomplete="off" maxlength="2048" />
             <div class="mvf-url-actions">
               <button type="button" id="mvf-play">▶ ОТКРЫТЬ</button>
               <button type="button" id="mvf-stop">■ СТОП</button>
@@ -226,7 +256,7 @@ function mvfInit() {
           </div>
           <label class="mvf-checkbox"><input type="checkbox" id="mvf-show-label" checked />Показывать метки на пустом экране</label>
           <button type="button" class="mvf-reset" id="mvf-reset">↺ ВЕРНУТЬ РАЗМЕР И ПОЛОЖЕНИЕ</button>
-          <div class="mvf-panel-foot">Mom Video Frame · v1.3.1 · настройки сохраняются в этом браузере</div>
+          <div class="mvf-panel-foot">Mom Video Frame · v${MVF_VERSION} · настройки сохраняются в этом браузере</div>
         </div>
       </section>
       <button class="mvf-launcher" id="mvf-launcher" type="button" hidden title="Показать Mom Video Frame">▣ <span>ВИДЕОРАМКА</span></button>
@@ -245,9 +275,9 @@ function mvfInit() {
     let playing = false;
     let activeSource = null;
     let moving = null;
-    let youtubePlayer = null;
     let generation = 0;
-    let videoElement = null;
+    // Controls of the running video: applyVolume() and destroy(). Null when the provider has none.
+    let engine = null;
 
     // A standard SillyTavern inline drawer. Unlike a floating Shadow DOM widget,
     // this lives in the real Extensions settings list (the one shown in ST's menu).
@@ -259,7 +289,7 @@ function mvfInit() {
         section.innerHTML = `
             <div class="inline-drawer">
                 <div class="inline-drawer-toggle inline-drawer-header">
-                    <b>MOM VIDEO FRAME <small style="font-weight: normal;opacity:.65;">v1.3.1</small></b>
+                    <b>MOM VIDEO FRAME <small style="font-weight: normal;opacity:.65;">v${MVF_VERSION}</small></b>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
                 <div class="inline-drawer-content">
@@ -377,17 +407,9 @@ function mvfInit() {
     function stopVideo() {
         generation++;
         // Destroy the player before removing its iframe; stale callbacks are ignored.
-        const previousPlayer = youtubePlayer;
-        youtubePlayer = null;
-        if (previousPlayer) {
-            try { previousPlayer.destroy(); } catch (_) { /* iframe may already be gone */ }
-        }
-        if (videoElement) {
-            videoElement.pause();
-            videoElement.removeAttribute('src');
-            videoElement.load();
-            videoElement = null;
-        }
+        const previousEngine = engine;
+        engine = null;
+        previousEngine?.destroy();
         player.replaceChildren();
         player.hidden = true;
         playing = false;
@@ -408,17 +430,20 @@ function mvfInit() {
         save();
     }
     function applyVolume() {
-        if (youtubePlayer) {
-            try {
-                youtubePlayer.setVolume(settings.volume);
-                if (settings.muted || settings.volume === 0) youtubePlayer.mute();
-                else youtubePlayer.unMute();
-            } catch (error) { console.warn('[Mom Video Frame] Volume:', error); }
-        }
-        if (videoElement) {
-            videoElement.volume = settings.volume / 100;
-            videoElement.muted = settings.muted || settings.volume === 0;
-        }
+        engine?.applyVolume();
+    }
+    /** YouTube IFrame API and VK VideoPlayer share setVolume()/mute(); VK takes 0..1 and spells unmute differently. */
+    function volumeEngine(playerApi, scale) {
+        return {
+            applyVolume() {
+                try {
+                    playerApi.setVolume(settings.volume * scale);
+                    if (settings.muted || settings.volume === 0) playerApi.mute();
+                    else (playerApi.unMute || playerApi.unmute).call(playerApi);
+                } catch (error) { console.warn('[Mom Video Frame] Volume:', error); }
+            },
+            destroy() { try { playerApi.destroy(); } catch (_) { /* iframe may already be gone */ } },
+        };
     }
     function renderVolume() {
         $('mvf-volume-range').value = String(settings.volume);
@@ -475,18 +500,19 @@ function mvfInit() {
         renderLockState();
         $('mvf-placeholder').hidden = playing || (!settings.labelVisible && isFrame);
         $('mvf-placeholder-primary').textContent = isFrame ? 'МЕСТО ДЛЯ ВИДЕО' : 'НЕТ СИГНАЛА';
-        $('mvf-placeholder-secondary').textContent = isFrame ? 'подгони рамку под плавающее окно' : 'вставь ссылку на ролик в настройках';
+        $('mvf-placeholder-secondary').textContent = isFrame ? 'подгони рамку под плавающее окно' : 'нажми и вставь ссылку на видео';
+        $('mvf-placeholder').title = isFrame ? 'Место для внешнего окна с видео' : 'Вставить ссылку на видео';
         $('mvf-footer-left').textContent = isFrame ? 'КАНАЛ 01 / ВНЕШНИЙ ЭКРАН' :
             settings.queue.length > 1 ? `КАНАЛ 02 / ОЧЕРЕДЬ ${settings.queueIndex + 1} ИЗ ${settings.queue.length}` : 'КАНАЛ 02 / ВСТРОЕННЫЙ ПЛЕЕР';
         $('mvf-footer-right').textContent = playing ? '● В ЭФИРЕ' : '○ ОЖИДАНИЕ';
         $('mvf-url-box').hidden = isFrame;
         $('mvf-mode-hint').textContent = isFrame
             ? 'Для обычного плавающего окна YouTube: помести его поверх прозрачной середины. Рамка остаётся в SillyTavern.'
-            : 'YouTube / Vimeo / прямой .mp4 или .webm. Автопереход: YouTube и видеофайлы; для Vimeo — кнопка следующего. Автовоспроизведение может блокироваться браузером.';
+            : 'YouTube, VK, Vimeo, пост Telegram и прямые .mp4 / .webm. Автопереход: YouTube, VK и видеофайлы; для Vimeo и Telegram — кнопка следующего. Автовоспроизведение может блокироваться браузером.';
         $('mvf-toggle-mode').textContent = isFrame ? '▣' : '▶';
         $('mvf-toggle-mode').title = isFrame ? 'Сейчас: внешнее окно. Переключить на плеер' : 'Сейчас: плеер. Переключить на рамку';
-        $('mvf-volume-open').hidden = isFrame;
-        if (isFrame) closeVolume();
+        $('mvf-volume-open').hidden = isFrame || (playing && !activeSource.volume);
+        if ($('mvf-volume-open').hidden) closeVolume();
         renderQueue();
         for (const button of $('mvf-modes').querySelectorAll('button[data-mode]')) {
             const active = button.dataset.mode === settings.mode;
@@ -542,6 +568,8 @@ function mvfInit() {
         const url = settings.queue[index];
         const source = mvfGetVideoSource(url);
         if (!source) { setStatus('Эта ссылка больше не поддерживается.'); return; }
+        // The shield would block the ▶ button of a video opened by hand; auto-advance keeps the lock.
+        if (!auto && settings.locked) setLocked(false);
         stopVideo();
         settings.queueIndex = index;
         settings.savedUrl = url;
@@ -562,16 +590,23 @@ function mvfInit() {
                 if (auto) urlObject.searchParams.set('autoplay', '1');
                 element.src = urlObject.href;
             } else {
-                element.src = source.src + (auto ? (source.src.includes('?') ? '&' : '?') + 'autoplay=1' : '');
+                // Telegram's post widget cannot autoplay.
+                element.src = source.src + (auto && source.provider !== 'telegram' ? (source.src.includes('?') ? '&' : '?') + 'autoplay=1' : '');
             }
         } else {
             element.controls = true;
             element.playsInline = true;
             element.preload = 'metadata';
             element.src = source.src;
-            videoElement = element;
             element.addEventListener('ended', () => onVideoEnded(token));
             element.addEventListener('error', () => { if (token === generation) setStatus('Не удалось загрузить видеофайл.'); });
+            engine = {
+                applyVolume() {
+                    element.volume = settings.volume / 100;
+                    element.muted = settings.muted || settings.volume === 0;
+                },
+                destroy() { element.pause(); element.removeAttribute('src'); element.load(); },
+            };
             applyVolume();
         }
         player.replaceChildren(element);
@@ -580,7 +615,7 @@ function mvfInit() {
         activeSource = source;
         renderVideoStatus();
         syncExtensionsSettings();
-        setStatus(`Видео ${index + 1} из ${settings.queue.length}: ${source.name}. ${source.provider === 'vimeo' ? 'Для Vimeo переход вручную.' : ''}`);
+        setStatus(`Видео ${index + 1} из ${settings.queue.length}: ${source.name}.${source.provider === 'vimeo' ? ' Для Vimeo переход вручную.' : source.provider === 'telegram' ? ' Нажми ▶ внутри поста: у Telegram нет внешней громкости и автоперехода.' : ''}`);
         if (source.provider === 'youtube') {
             mvfGetYouTubeAPI().then(api => {
                 if (token !== generation || !api || !element.isConnected) {
@@ -588,7 +623,7 @@ function mvfInit() {
                     return;
                 }
                 try {
-                    youtubePlayer = new api.Player(element, {
+                    const youtubePlayer = new api.Player(element, {
                         events: {
                             onReady: () => { if (token === generation) applyVolume(); },
                             onStateChange: ev => { if (ev.data === api.PlayerState.ENDED) onVideoEnded(token); },
@@ -596,9 +631,34 @@ function mvfInit() {
                             onAutoplayBlocked: () => { if (token === generation) setStatus('Браузер остановил автозапуск. Нажми ▶ на видео.'); },
                         },
                     });
+                    engine = volumeEngine(youtubePlayer, 1);
                 } catch (error) {
                     console.warn('[Mom Video Frame] Cannot connect YouTube controls:', error);
                     if (token === generation) setStatus('YouTube загрузился без внешнего управления.');
+                }
+            });
+        } else if (source.provider === 'vk') {
+            mvfGetVKAPI().then(api => {
+                if (token !== generation || !api || !element.isConnected) {
+                    if (token === generation && !api) setStatus('Видео работает, но API плеера VK недоступен: внешняя громкость и автопереход могут не работать.');
+                    return;
+                }
+                try {
+                    const vkPlayer = api.VideoPlayer(element);
+                    vkPlayer.on('inited', () => { if (token === generation) applyVolume(); });
+                    // VK always starts autoplay without sound; the chosen volume returns when playback begins.
+                    vkPlayer.on('started', () => { if (token === generation) applyVolume(); });
+                    vkPlayer.on('ended', () => onVideoEnded(token));
+                    vkPlayer.on('error', () => { if (token === generation) setStatus('VK не даёт встроить этот ролик: он удалён, закрыт или показывается только на сайтах ВК.'); });
+                    // A refused video shows VK's own "Видео недоступно" screen and sends no event at all.
+                    setTimeout(() => {
+                        if (token === generation && vkPlayer.getState() === 'uninited') setStatus('VK не открыл ролик во встроенном плеере: он закрыт для показа на других сайтах либо VK ограничил показ без входа. Кнопка «Смотреть» в окне откроет ролик на VK.');
+                    }, 6000);
+                    engine = volumeEngine(vkPlayer, 0.01);
+                    applyVolume();
+                } catch (error) {
+                    console.warn('[Mom Video Frame] Cannot connect VK controls:', error);
+                    if (token === generation) setStatus('VK загрузился без внешнего управления.');
                 }
             });
         } else if (source.type === 'video' && auto) {
@@ -608,7 +668,7 @@ function mvfInit() {
     function playUrl() {
         const url = $('mvf-url').value.trim();
         if (!url) { setStatus('Вставь ссылку на видео.'); return; }
-        if (!mvfGetVideoSource(url)) { setStatus('Не могу встроить эту ссылку. Поддерживаются YouTube, Vimeo и прямые .mp4 / .webm / .ogg.'); return; }
+        if (!mvfGetVideoSource(url)) { setStatus('Не могу встроить эту ссылку. Поддерживаются YouTube, VK, посты Telegram (t.me/канал/123), Vimeo и прямые .mp4 / .webm / .ogg.'); return; }
         settings.queue = [url];
         settings.queueIndex = 0;
         startQueueIndex(0);
@@ -639,7 +699,9 @@ function mvfInit() {
         moving = {
             action, pointerId: event.pointerId,
             clientX: event.clientX, clientY: event.clientY,
-            x: settings.x, y: settings.y, w: settings.w, h: settings.h,
+            // Start from what is on screen: in a small window the dock is shown clamped.
+            x: parseFloat(dock.style.left), y: parseFloat(dock.style.top),
+            w: parseFloat(dock.style.width), h: parseFloat(dock.style.height),
             target: event.currentTarget,
         };
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -688,6 +750,11 @@ function mvfInit() {
     });
 
     $('mvf-open-settings').addEventListener('click', () => setPanelOpen(panel.hidden));
+    $('mvf-placeholder').addEventListener('click', () => {
+        if (settings.mode !== 'embed') setMode('embed');
+        setPanelOpen(true);
+        $('mvf-url').focus();
+    });
     $('mvf-panel-close').addEventListener('click', () => setPanelOpen(false));
     $('mvf-minimize').addEventListener('click', () => toggleVisible(false));
     $('mvf-lock').addEventListener('click', () => setLocked(!settings.locked));
@@ -770,7 +837,12 @@ function mvfInit() {
         settings.x = null; settings.y = d.y; settings.w = d.w; settings.h = d.h;
         geometry(); save();
     });
-    window.addEventListener('resize', () => { geometry(); save(); }, { passive: true });
+    // A temporarily narrow window only limits the view; it must not overwrite the saved geometry.
+    window.addEventListener('resize', () => {
+        const saved = { x: settings.x, y: settings.y, w: settings.w, h: settings.h };
+        geometry();
+        Object.assign(settings, saved);
+    }, { passive: true });
 
     // Esc only closes our own settings, not ST popups.
     shadow.addEventListener('keydown', (event) => {
